@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Cycles' precompiled CUDA and OptiX kernels from the official Blender 5.3.0 Linux build, checked
-# against the SHA-256 blender.org publishes for it, into <dir>/5.3/scripts/addons_core/cycles/lib:
+# Cycles' precompiled CUDA, OptiX and HIP kernels from the official Blender 5.3.0 Linux build,
+# checked against the SHA-256 blender.org publishes for it, into <dir>/5.3/scripts/addons_core/cycles/lib:
 # a PORTABLE_BLENDER_DIR for build-blender.sh, which builds no GPU kernels itself
-# (WITH_CYCLES_CUDA_BINARIES=OFF) and fails without these.
+# (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF) and fails without these.
 #
 # usage: tools/fetch-cycles-kernels.sh <dir>
 set -euo pipefail
@@ -21,5 +21,5 @@ echo "$SHA256  $tmp/blender.tar.xz" | sha256sum -c --quiet -
 mkdir -p "$dir"
 tar -xJf "$tmp/blender.tar.xz" -C "$dir" --strip-components=1 --wildcards \
   "*/$KERNELS/kernel_sm_*.cubin.zst" "*/$KERNELS/kernel_compute_*.ptx.zst" "*/$KERNELS/kernel_optix*.ptx.zst" \
-  "*/$KERNELS/kernel_gfx*.fatbin.zst"
+  "*/$KERNELS/kernel_gfx*.fatbin.zst" "*/$KERNELS/kernel_rt_gfx*.hipfb.zst"
 echo "Cycles kernels: $(find "$dir/$KERNELS" -type f | wc -l) files in $dir/$KERNELS"

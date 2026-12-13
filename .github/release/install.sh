@@ -28,7 +28,8 @@
 # the next install, which removes it.
 # Linux x64 with glibc 2.28 or newer, zstd to unpack it, and the X11 and OpenGL client libraries
 # stock Blender needs too (libX11, libXext, libSM, libICE, libGL), or macOS on Apple silicon. GPU
-# rendering needs the NVIDIA driver (Cycles CUDA/OptiX, EEVEE on Vulkan) on Linux; Metal on macOS.
+# rendering uses the NVIDIA driver (Cycles CUDA/OptiX) or AMD ROCm HIP (Cycles HIP/HIP RT) on Linux,
+# with EEVEE on Vulkan; Metal on macOS.
 set -eu
 
 name="@NAME@"

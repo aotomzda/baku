@@ -85,8 +85,18 @@ if [ "$platform" = linux-x64 ]; then
   done < <(find "$pkg" -type f)
   echo "Checked $elves ELF files: search paths relative, glibc 2.28 and libstdc++ 3.4.25 at most."
   # Cycles on NVIDIA and AMD GPUs needs the official kernels (build-blender.sh installs them).
+  # A build linked with HIP RT also needs the RT kernels; the bundled HIPRT library needs its
+  # license whether or not libbaku uses it.
   kernels="$pkg/lib/5.3/scripts/addons_core/cycles/lib"
-  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
+  kernel_patterns=('kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst')
+  if readelf -d "$pkg/lib/libbaku.so" | grep -q 'NEEDED.*libhiprt'; then
+    kernel_patterns+=('kernel_rt_gfx*.hipfb.zst')
+  fi
+  if compgen -G "$pkg/lib/lib/libhiprt*64.so" > /dev/null; then
+    [ -s "$pkg/lib/licenses/hiprt-LICENSE" ] || bad="$bad
+HIP RT library is bundled without lib/licenses/hiprt-LICENSE"
+  fi
+  for pattern in "${kernel_patterns[@]}"; do
     compgen -G "$kernels/$pattern" > /dev/null || bad="$bad
 no Cycles kernels $pattern in lib/5.3/scripts/addons_core/cycles/lib"
   done

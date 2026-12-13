@@ -4,11 +4,12 @@
 # - Blender at build-blender.sh's BLENDER_TAG, refused unless it is BLENDER_COMMIT;
 # - Blender's precompiled libraries at the commit that tree pins (its lib/<platform> submodule),
 #   not the tip of their release branch;
-# - on Linux, Cycles' CUDA and OptiX kernels from the official build (fetch-cycles-kernels.sh).
+# - on Linux, Cycles' CUDA, OptiX and HIP kernels from the official build (fetch-cycles-kernels.sh).
 # build-blender.sh then builds and installs, with ccache when CCACHE names it.
 #
 # usage: tools/ci-build-lib.sh <install dir>
-# Environment: BA_CI_SRC (sources and build tree; default $RUNNER_TEMP/src), CCACHE, JOBS.
+# Environment: BA_CI_SRC (sources and build tree; default $RUNNER_TEMP/src), CCACHE, JOBS,
+# BAKU_HIPRT=0 to disable AMD HIP RT (it is on by default when the precompiled library is present).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,17 +23,21 @@ case "$(uname -s)" in
   *) platform=linux_x64 ;;
 esac
 mkdir -p "$src"
+git lfs install --skip-repo > /dev/null
 
-git clone -q --depth 1 --branch "$tag" https://projects.blender.org/blender/blender.git "$src/blender"
+GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://projects.blender.org/blender/blender.git "$src/blender"
 actual="$(git -C "$src/blender" rev-parse HEAD)"
 [ "$actual" = "$commit" ] || { echo "Blender $tag is $actual, not the pinned $commit" >&2; exit 1; }
+
+# The source tree's startup file and bundled assets are LFS files too: fetch the ones the
+# headless build installs (docs, platform bundles and the like are not needed).
+git -C "$src/blender" lfs pull --include="assets/**,release/datafiles/**"
 
 # The precompiled libraries are LFS files: fetch the pinned commit's pointers, then the files in
 # one batch.
 libs="$src/blender/lib/$platform"
 lib_commit="$(git -C "$src/blender" ls-tree HEAD "lib/$platform" | awk '{ print $3 }')"
 [ -n "$lib_commit" ] || { echo "Blender $tag pins no lib/$platform" >&2; exit 1; }
-git lfs install --skip-repo > /dev/null
 git init -q "$libs"
 git -C "$libs" remote add origin "https://projects.blender.org/blender/lib-$platform.git"
 GIT_LFS_SKIP_SMUDGE=1 git -C "$libs" fetch -q --depth 1 origin "$lib_commit"

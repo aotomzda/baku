@@ -11,7 +11,8 @@
 # - WITH_CODEC_FFMPEG=ON, WITH_AUDASPACE=ON, WITH_CODEC_SNDFILE=ON (movie files with their sound, as
 #   stock: the headless preset turns them off; the precompiled libs are static, so nothing is
 #   installed beside the library). No audio device: sound is only mixed down into movies.
-# Linux: EEVEE on Vulkan, Cycles CUDA + OptiX. macOS: EEVEE and Cycles on Metal.
+# Linux: EEVEE on Vulkan, Cycles CUDA + OptiX + HIP, and HIP RT from Blender's precompiled
+# HIPRT library (BAKU_HIPRT=0 disables it). macOS: EEVEE and Cycles on Metal.
 #
 # Measured clean build time on 32-core Linux (28 Ninja jobs + ld.lld): ~6m 27s.
 #
@@ -19,7 +20,8 @@
 # (precompiled libs, to share one checkout between trees), CCACHE (compiler launcher),
 # BAKU_PATCH (the patch file the source tree carries, default patches/blender-5.3-ba-lib.patch: applied
 # when the tree lacks the shim, and its sha256 built into the library, which ba_lib_patch() reports),
-# BLENDER_CONFIGURE_ONLY=1 (stop after cmake).
+# BLENDER_CONFIGURE_ONLY=1 (stop after cmake), BAKU_HIPRT=0 (Linux: disable Cycles HIP RT; it uses
+# Blender's precompiled HIPRT library and is enabled by default when that library is present).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,6 +36,7 @@ PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 OPTIX_TAG="v8.1.0"
+HIPRT_ENABLED=0
 
 case "$(uname -s)" in
   Darwin)
@@ -64,7 +67,6 @@ case "$(uname -s)" in
       -DOPTIX_ROOT_DIR="${OPTIX_DIR}"
       -DWITH_CYCLES_DEVICE_HIP=ON
       -DWITH_CYCLES_HIP_BINARIES=OFF
-      -DWITH_CYCLES_DEVICE_HIPRT=OFF
       -DWITH_CYCLES_DEVICE_METAL=OFF
       -DWITH_GHOST_WAYLAND=OFF
       -DWITH_GHOST_X11=OFF
@@ -73,7 +75,30 @@ case "$(uname -s)" in
     )
     ;;
 esac
+
 LIBDIR="${BLENDER_LIBDIR:-${BLENDER_DIR}/lib/${PLATFORM_LIBS}}"
+
+if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
+  HIPRT_LIBDIR="${LIBDIR}/hiprt"
+  if [ "${BAKU_HIPRT:-1}" = 1 ]; then
+    if [ -f "${HIPRT_LIBDIR}/include/hiprt/hiprt.h" ] && compgen -G "${HIPRT_LIBDIR}/lib/libhiprt*64.so" > /dev/null; then
+      HIPRT_ENABLED=1
+      HIPRT_LIB="$(compgen -G "${HIPRT_LIBDIR}/lib/libhiprt*64.so" | sort -V | tail -1)"
+      PLATFORM_ARGS+=(
+        -DWITH_CYCLES_DEVICE_HIPRT=ON
+        -DHIPRT_ROOT_DIR="${HIPRT_LIBDIR}"
+        -DHIPRT_INCLUDE_DIR="${HIPRT_LIBDIR}/include"
+        -DHIPRT_LIBRARY="${HIPRT_LIB}"
+      )
+      echo "HIP RT: enabled with ${HIPRT_LIB}"
+    else
+      echo "BAKU_HIPRT=1 but no precompiled HIPRT in ${HIPRT_LIBDIR}; building HIP without HIP RT" >&2
+    fi
+  fi
+  if [ "${HIPRT_ENABLED}" = 0 ]; then
+    PLATFORM_ARGS+=(-DWITH_CYCLES_DEVICE_HIPRT=OFF)
+  fi
+fi
 
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "${SRC_ROOT}"
@@ -173,15 +198,23 @@ rm -rf "${INSTALL_DIR}/5.3/python/bin"
 # (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
 if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
   KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
-  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
+  KERNEL_PATTERNS=('kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst')
+  if [ "${HIPRT_ENABLED}" = 1 ]; then
+    KERNEL_PATTERNS+=('kernel_rt_gfx*.hipfb.zst')
+  fi
+  for pattern in "${KERNEL_PATTERNS[@]}"; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then
       echo "No Cycles kernels ${pattern} in ${KERNELS}: set PORTABLE_BLENDER_DIR to an official Blender 5.3.0, or run tools/fetch-cycles-kernels.sh <dir> and set it to <dir>" >&2
       exit 1
     fi
   done
   mkdir -p "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib"
-  cp -f "${KERNELS}"/kernel_sm_*.cubin.zst "${KERNELS}"/kernel_compute_*.ptx.zst "${KERNELS}"/kernel_optix*.ptx.zst "${KERNELS}"/kernel_gfx*.fatbin.zst \
-        "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/"
+  for pattern in "${KERNEL_PATTERNS[@]}"; do
+    cp -f "${KERNELS}"/${pattern} "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/"
+  done
+  # The precompiled lib ships either way; the license must travel with it.
+  mkdir -p "${INSTALL_DIR}/licenses"
+  cp -f "${REPO_ROOT}/tools/hiprt-LICENSE" "${INSTALL_DIR}/licenses/hiprt-LICENSE"
 fi
 
 echo "Installed ${LIB_FILE} -> ${INSTALL_DIR}/${LIB_FILE}"

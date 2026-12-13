@@ -19,6 +19,11 @@ curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
 
 In a sandbox where `~/.baku` isn't writable, run `ba` with `BAKU_RUNTIME_DIR=/tmp/baku`.
 
+On Linux, EEVEE renders on Vulkan and Cycles renders on NVIDIA CUDA/OptiX or AMD HIP. AMD rendering
+needs the ROCm HIP runtime (`libamdhip64`); add your user to the `video` and `render` groups. HIP RT
+is on by default in Linux builds, using the HIPRT library shipped with Blender's precompiled
+libraries; `BAKU_HIPRT=0` builds HIP without RT.
+
 ## Set up your agent
 
 Paste this to your agent:
