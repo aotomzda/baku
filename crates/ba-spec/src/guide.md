@@ -19,7 +19,12 @@ Model
   rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
-  script.run takes the program inline as code; path only for an existing file.
+  script.run takes the program inline as code, path for an existing file, or text, the name of
+  a Text datablock; session.open {run_scripts: true} runs a .blend's registered (use_module) ones.
+  A program a file carries (text, or a run_scripts block) runs in a closed in-memory
+  scene-editing profile: D, C, bpy.ops on scene data and the scene/object/mesh/material/schema
+  commands, with no config, session, asset, render, snapshot or filesystem authority. Its body
+  is Psychoscript JavaScript, so Python syntax in a text block fails to compile (no CPython).
   After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
@@ -107,7 +112,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     which win; a missing key is null. coll.items() gives [name, item]
   identity          same data, same JS object: ob === D.objects.get(ob.name); compare .name
                     across reloads
-  temp_override     2nd arg {active_object | object, selected_objects}; for mode use
+  temp_override     2nd arg {active_object | object, selected_objects, edit_object,
+                    particle_system}, plus the pointer operators whose poll reads one
+                    (id, asset, animated_id, nla_strip, constraint); for mode use
                     bpy.ops.object.mode_set
   no overloading    @ is matmul: m.matmul(n | v), q.matmul(r | v); * is mul, per component or
                     by a number: v.mul(u | s), q.mul(r | s); v.add(u), v.sub(u) take Vectors;
@@ -126,6 +133,8 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     ba describe bulk.<name>
+  bl_ops.warnings() the warnings a native operator just reported (a mesh with no UV map, a
+                    skipped file), which bpy.ops has no report list to reach
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the

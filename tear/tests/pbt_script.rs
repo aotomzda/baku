@@ -12,12 +12,16 @@
 //!   never `a.js`) and refuses lexical escapes even when the target does not exist.
 
 use ba_commands::handlers::script_fs::Roots as FsRoots;
-use ba_commands::handlers::script_modules::{Loader, Roots};
+use ba_commands::handlers::script_modules::{Loader, Roots, SourceLimits};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tear_pbt::prelude::*;
+
+/// The cap each module file is read under. A P-SCR fixture is a handful of bytes; the value is
+/// only the bound a run names (config.script_max_source_bytes).
+const MODULE_MAX_SOURCE_BYTES: usize = 64 << 20;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -66,8 +70,8 @@ fn p_scr_1_import_confine_enforces_roots() {
     std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
 
     let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
-    let loader = Loader::new(&roots, None, Vec::new());
-    let unrooted = Loader::new(&Roots::default(), None, Vec::new());
+    let loader = Loader::new(&roots, None, SourceLimits { entry: MODULE_MAX_SOURCE_BYTES, module: MODULE_MAX_SOURCE_BYTES });
+    let unrooted = Loader::new(&Roots::default(), None, SourceLimits { entry: MODULE_MAX_SOURCE_BYTES, module: MODULE_MAX_SOURCE_BYTES });
     let id_of = |loaded: Result<Option<LoadedModule>, String>| match loaded {
         Ok(Some(LoadedModule::Source { id, .. } | LoadedModule::Compiled { id, .. })) => Ok(id),
         other => Err(format!("{other:?}")),
@@ -219,7 +223,7 @@ fn p_scr_4_dotted_module_resolution_and_lexical_escape() {
     let root = dir.path().join("mods");
     fs::create_dir_all(&root).unwrap();
     let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
-    let loader = Loader::new(&roots, None, Vec::new());
+    let loader = Loader::new(&roots, None, SourceLimits { entry: MODULE_MAX_SOURCE_BYTES, module: MODULE_MAX_SOURCE_BYTES });
 
     property(
         r#gen::tuple((

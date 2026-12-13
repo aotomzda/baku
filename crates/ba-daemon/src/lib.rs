@@ -461,6 +461,7 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
     let (tx, rx) = mpsc::channel::<ActorMsg>();
+    let _ = shared.actor_wake.set(tx.clone());
     let accept_shared = Arc::clone(&shared);
     let accept_tx = tx.clone();
     let accept_opts = Arc::new(opts.clone());

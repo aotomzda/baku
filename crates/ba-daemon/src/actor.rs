@@ -475,6 +475,7 @@ pub(crate) fn run(
     let mut pressure_seen = false;
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ActorMsg::Wake) => {}
             Ok(msg) => {
                 // Don't advertise an actor as a victim while a long job owns
                 // this thread. Admission checks remain authoritative.

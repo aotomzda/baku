@@ -1,15 +1,16 @@
 //! Exchange-format export ("asset.export"): geometry for another tool. .blend data comes in
 //! through asset_library.rs (asset.load) and a .blend is written by session.save.
 //!
-//! Blender's glTF/FBX exporters are Python operators and its OBJ/STL/USD/Alembic ones are C
-//! operators. All path/format validation and extension detection is pure Rust; the exporter
-//! runs through ba_asset_io_json, with the generic selection/modifier/animation parameters
-//! mapped to that exporter's own option names here (exporter_options).
-//!
-//! Parameter contract assumed for the RS-05 specs:
-//!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
-//!                  selected_only: bool, apply_modifiers: bool, export_animations: bool,
-//!                  frame_start/frame_end: int}
+//! glTF, GLB and FBX are written in Rust over shared scene extraction. Other formats
+//! go through Blender operators via ba_asset_io_json, with their specific option names
+//! mapped by exporter_options.
+
+mod bvh;
+mod fbx;
+mod gltf;
+mod scene;
+pub mod svg;
+pub mod uv_layout;
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -77,6 +78,13 @@ impl AssetFormat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Meshopt,
+    Draco,
+}
+
 struct ExportRequest {
     path: String,
     format: AssetFormat,
@@ -86,7 +94,7 @@ struct ExportRequest {
     /// None keeps the exporter's own default.
     export_animations: Option<bool>,
     frame_range: Option<(i64, i64)>,
-    gltf_format: &'static str,
+    compression: Compression,
 }
 
 /// The exporter's own option names for asset.export's generic parameters. Selection is
@@ -166,23 +174,8 @@ fn exporter_options(
                 None => {}
             }
         }
-        AssetFormat::Glb | AssetFormat::Gltf => {
-            set("use_selection", json!(selection));
-            set("export_apply", json!(request.apply_modifiers));
-            if let Some(animate) = animate {
-                set("export_animations", json!(animate));
-            }
-            if request.frame_range.is_some() {
-                set("export_frame_range", json!(true));
-            }
-        }
-        AssetFormat::Fbx => {
-            set("use_selection", json!(selection));
-            set("use_mesh_modifiers", json!(request.apply_modifiers));
-            if let Some(animate) = animate {
-                set("bake_anim", json!(animate));
-            }
-        }
+        AssetFormat::Glb | AssetFormat::Gltf => unreachable!("native glTF export"),
+        AssetFormat::Fbx => unreachable!("native FBX export"),
     }
     Ok(options)
 }
@@ -317,6 +310,11 @@ fn resolve_format(params: &Value, path: &Path) -> Result<AssetFormat, CommandErr
             )
         });
     }
+    if requested.eq_ignore_ascii_case("gltf")
+        && AssetFormat::from_path(path) == Some(AssetFormat::Glb)
+    {
+        return Ok(AssetFormat::Glb);
+    }
     AssetFormat::from_token(&requested).ok_or_else(|| {
         invalid(
             format!("Unsupported asset format '{}'", requested),
@@ -380,10 +378,9 @@ fn export_asset_via_blender(
         "path": request.path,
         "format": request.format.name(),
         "objects": request.objects,
-        "gltf_format": request.gltf_format,
         "options": options,
     });
-    // Exporters without explicit frames (glTF, FBX, USD) export the scene range.
+    // Exporters without explicit frames (USD) export the scene range.
     let raw = match request.frame_range {
         Some((start, end)) => super::bake::with_scene_range(engine, start, end, || {
             engine.asset_io_json("export", &payload.to_string())
@@ -409,6 +406,7 @@ fn export_asset_via_blender(
     if let Some(obj) = val.as_object_mut() {
         obj.remove("imported_objects");
         obj.remove("selected_objects");
+        obj.remove("status");
         obj.insert("objects".to_string(), exported_list);
     }
     Ok(val)
@@ -452,7 +450,6 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         ));
     }
     let export_animations = export_animations.or(frame_range.map(|_| true));
-    ensure_export_parent(&path)?;
 
     if !objects.is_empty() {
         let available = scene_object_names(ctx.engine);
@@ -473,11 +470,25 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         }
     }
 
-    let gltf_format = match format {
-        AssetFormat::Glb => "GLB",
-        AssetFormat::Gltf => "GLTF_SEPARATE",
-        _ => "",
+    let compression = match opt_string(params, "gltf_compression")?.as_deref() {
+        None | Some("none") => Compression::None,
+        Some("meshopt") => Compression::Meshopt,
+        Some("draco") => Compression::Draco,
+        Some(_) => {
+            return Err(invalid(
+                "Invalid gltf_compression",
+                "Use none, meshopt or draco.",
+            ));
+        }
     };
+    if compression != Compression::None && !matches!(format, AssetFormat::Glb | AssetFormat::Gltf) {
+        return Err(invalid(
+            "gltf_compression needs a glTF file",
+            "Export to .glb or .gltf, or omit gltf_compression.",
+        ));
+    }
+    // Only now, with the request fully validated, may the output directory be created.
+    ensure_export_parent(&path)?;
     let request = ExportRequest {
         path: path_text,
         format,
@@ -486,9 +497,22 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         apply_modifiers,
         export_animations,
         frame_range,
-        gltf_format,
+        compression,
     };
-    let mut result = export_asset_via_blender(ctx.engine, &request)?;
+    let mut result = match format {
+        AssetFormat::Glb | AssetFormat::Gltf => gltf::export(
+            ctx.engine,
+            &request,
+            &json!({"export_cameras":true,"export_lights":true,"export_tangents":true}),
+        )
+        .map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
+        })?,
+        AssetFormat::Fbx => fbx::export(ctx.engine, &request).map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("FBX export failed: {e}"))
+        })?,
+        _ => export_asset_via_blender(ctx.engine, &request)?,
+    };
     if let Some(obj) = result.as_object_mut() {
         obj.insert("path".to_string(), json!(request.path));
         obj.insert("format".to_string(), json!(format.name()));
@@ -501,8 +525,143 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     Ok(result)
 }
 
+/// Native implementation of Blender's import_anim.bvh keyword interface.
+pub fn import_bvh(engine: &BlenderEngine, options: &Value) -> Result<Value, String> {
+    bvh::import::load(engine, options)
+}
+
+/// Native implementation of Blender's export_anim.bvh keyword interface. `active` is a
+/// context_override's object name, otherwise the context's active object is exported.
+pub fn export_bvh(
+    engine: &BlenderEngine,
+    options: &Value,
+    active: Option<&str>,
+) -> Result<Value, String> {
+    bvh::export::save(engine, options, active)
+}
+
+/// export_anim.bvh's poll(): the active object (or the override's) is an armature.
+pub fn bvh_export_poll(engine: &BlenderEngine, active: Option<&str>) -> Result<bool, String> {
+    bvh::export::poll(engine, active)
+}
+
+/// Native implementation of Blender's export_scene.gltf keyword interface.
+pub fn export_gltf(engine: &BlenderEngine, options: &Value) -> Result<Value, String> {
+    let path = options["filepath"]
+        .as_str()
+        .ok_or("missing glTF filepath")?;
+    let flag = |key: &str| {
+        options[key]
+            .as_bool()
+            .or_else(|| options[key].as_i64().map(|i| i != 0))
+            .unwrap_or(false)
+    };
+    let range = flag("export_frame_range").then(|| {
+        (
+            super::bake::scene_frame(engine, "scene.frame_start", 1),
+            super::bake::scene_frame(engine, "scene.frame_end", 250),
+        )
+    });
+    let format = match options["export_format"]
+        .as_str()
+        .unwrap_or("GLB")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "GLB" | "GLTF_EMBEDDED" => AssetFormat::Glb,
+        "GLTF_SEPARATE" => AssetFormat::Gltf,
+        other => {
+            return Err(format!(
+                "unsupported export_format '{other}' (expected GLB, GLTF_EMBEDDED or GLTF_SEPARATE)"
+            ));
+        }
+    };
+    if flag("export_draco_mesh_compression_enable") && flag("export_meshopt_compression_enable") {
+        return Err("Draco and meshopt compression are mutually exclusive".into());
+    }
+    let request = ExportRequest {
+        path: path.to_string(),
+        format,
+        objects: vec![],
+        selected_only: flag("use_selection"),
+        apply_modifiers: flag("export_apply"),
+        export_animations: options
+            .get("export_animations")
+            .map(|_| flag("export_animations")),
+        frame_range: range,
+        compression: if flag("export_draco_mesh_compression_enable") {
+            Compression::Draco
+        } else if flag("export_meshopt_compression_enable") {
+            Compression::Meshopt
+        } else {
+            Compression::None
+        },
+    };
+    gltf::export(engine, &request, options)
+}
+
+/// Native implementation of the io_mesh_uv_layout add-on's uv.export_layout operator: the same
+/// keyword arguments, the same context (active and selected objects, with context_override).
+pub fn export_uv_layout(
+    engine: &BlenderEngine,
+    options: &Value,
+    override_value: &Value,
+) -> Result<Value, String> {
+    uv_layout::export(engine, options, override_value)
+}
+
+/// uv.export_layout.poll(): the context's active object is a mesh that has a UV layer.
+pub fn poll_uv_layout(override_value: &Value) -> Result<bool, String> {
+    uv_layout::poll(override_value)
+}
+
+/// Import glTF 2.0 through the same native reader used by the Blender-style operator.
+pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let start = Instant::now();
+    let (_, path) = required_path(params)?;
+    if !matches!(
+        AssetFormat::from_path(&path),
+        Some(AssetFormat::Gltf | AssetFormat::Glb)
+    ) {
+        return Err(invalid(
+            "asset.import reads .glb and .gltf files",
+            "Use asset.load with datablocks for .blend libraries.",
+        ));
+    }
+    if !path.is_file() {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            format!("glTF file not found: {}", path.display()),
+        ));
+    }
+    bool_param(params, "import_point_as_pointcloud", false)?;
+    bool_param(params, "import_merge_material_slots", true)?;
+    bool_param(params, "import_pack_images", true)?;
+    bool_param(params, "merge_vertices", false)?;
+    let mut result = import_gltf(ctx.engine, &path, params).map_err(|message| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("glTF import failed: {message}"),
+        )
+    })?;
+    result["elapsed_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
+    Ok(result)
+}
+
+pub fn import_gltf(engine: &BlenderEngine, path: &Path, options: &Value) -> Result<Value, String> {
+    gltf::import::load(engine, path, options)
+}
+
+/// Import SVG as curves through the native port of Blender's `io_curve_svg` add-on.
+pub fn import_svg_operator(
+    engine: &BlenderEngine,
+    options: &Value,
+) -> Result<svg::Outcome, String> {
+    svg::import_operator(engine, options)
+}
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("asset.export", handle_export);
+    reg.register("asset.import", handle_import);
 }
 
 #[cfg(test)]
@@ -518,7 +677,7 @@ mod tests {
             apply_modifiers: true,
             export_animations: None,
             frame_range: None,
-            gltf_format: "",
+            compression: Compression::None,
         }
     }
 
@@ -528,22 +687,6 @@ mod tests {
 
     #[test]
     fn generic_parameters_map_to_each_exporters_options() {
-        let mut gltf = request(AssetFormat::Glb);
-        gltf.objects = vec!["Hero".into()];
-        gltf.apply_modifiers = false;
-        gltf.export_animations = Some(true);
-        gltf.frame_range = Some((10, 20));
-        assert_eq!(
-            options(&gltf),
-            json!({"use_selection": true, "export_apply": false, "export_animations": true, "export_frame_range": true})
-        );
-        let mut fbx = request(AssetFormat::Fbx);
-        fbx.selected_only = true;
-        fbx.export_animations = Some(false);
-        assert_eq!(
-            options(&fbx),
-            json!({"use_selection": true, "use_mesh_modifiers": true, "bake_anim": false})
-        );
         // Omitted export_animations keeps the exporter's default.
         assert_eq!(
             options(&request(AssetFormat::Usd)),

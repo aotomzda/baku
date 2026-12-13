@@ -357,16 +357,20 @@ fn bake_physics_via_blender(
                 )
             });
             match outcome {
-                Ok(Ok(raw)) if op_finished(&raw) => baked.push(json!({
-                    "object": name,
-                    "objects": [name],
-                    "kind": "GEONODES",
-                    "frame_start": request.frame_start,
-                    "frame_end": request.frame_end,
-                    "frame_count": request.frame_end - request.frame_start + 1,
-                    "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-                })),
-                Ok(Ok(raw)) => errors.push(format!("{name}: GEONODES bake did not finish: {raw}")),
+                Ok(Ok(raw)) => match op_failed_because(&raw) {
+                    None => baked.push(json!({
+                        "object": name,
+                        "objects": [name],
+                        "kind": "GEONODES",
+                        "frame_start": request.frame_start,
+                        "frame_end": request.frame_end,
+                        "frame_count": request.frame_end - request.frame_start + 1,
+                        "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+                    })),
+                    Some(reason) => {
+                        errors.push(format!("{name}: GEONODES bake did not run: {reason}"))
+                    }
+                },
                 Ok(Err(error)) => errors.push(format!("{name}: GEONODES bake failed: {error:?}")),
                 Err(error) => return Err(error),
             }
@@ -697,6 +701,150 @@ fn op_finished(raw: &str) -> bool {
         .is_some_and(|status| status.iter().any(|s| s == "FINISHED"))
 }
 
+/// Why a finished operator's outcome is not a success: its status vec, its `ok` flag, or the
+/// reports (`message`) it carries. None is a success. A CANCELLED or RUNNING_MODAL run, or one
+/// the shim already failed on an error report, is not a bake.
+fn op_failed_because(raw: &str) -> Option<String> {
+    let outcome: Value = serde_json::from_str(raw).ok()?;
+    if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
+        let kind = outcome
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("operator_failed");
+        let message = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the operator failed");
+        return Some(format!("{kind}: {message}"));
+    }
+    let status: Vec<String> = outcome
+        .get("status")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let finished = status.iter().any(|s| s == "FINISHED");
+    let stopped = status
+        .iter()
+        .find(|s| matches!(s.as_str(), "CANCELLED" | "RUNNING_MODAL"));
+    if let Some(stopped) = stopped {
+        return Some(format!("status {stopped} (status {status:?})"));
+    }
+    if !finished {
+        return Some(format!("no FINISHED status (status {status:?})"));
+    }
+    outcome
+        .get("warnings")
+        .and_then(Value::as_array)
+        .filter(|w| !w.is_empty())
+        .map(|warnings| {
+            let listed: Vec<&str> = warnings.iter().filter_map(Value::as_str).collect();
+            format!("the operator reported problems: {}", listed.join("; "))
+        })
+}
+
+/// The frames a cache file's stem names, Blender's `BLI_path_frame` naming: one frame
+/// (`fluid_data_0007` → 7..=7), or a compressed cache's range (`fluid_data_0001_0007` → 1..=7).
+fn cache_frames_of(path: &std::path::Path) -> Option<(i64, i64)> {
+    let stem = path.file_stem()?.to_str()?;
+    let frame = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<i64>().ok())
+            .flatten()
+    };
+    let mut parts = stem.rsplit('_');
+    let last = frame(parts.next()?)?;
+    match parts.next().and_then(frame) {
+        Some(first) => Some((first, last)),
+        None => Some((last, last)),
+    }
+}
+
+/// Verify that a finished FLUID bake really wrote its payload: the domain's cache directory must
+/// hold non-empty data files for the first and last baked frames. The operator finishing and the
+/// domain's flags (`has_cache_baked_data`, `cache_frame_pause_data`) say a bake ran, not that the
+/// bytes reached the disk; a directory left from an earlier bake, a failed write or a truncated
+/// close would otherwise be reported as a successful bake (Blender writes
+/// `<cache_directory>/data/<name>_####.<ext>`, MANTA::getFile).
+fn fluid_cache_written(
+    engine: &BlenderEngine,
+    settings: &str,
+    frame_start: i64,
+    frame_end: i64,
+) -> Result<(), String> {
+    let raw = rna_value(engine, &format!("{settings}.cache_directory"));
+    let raw = raw.as_str().unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(
+            "the domain has no cache_directory, so the bake had nowhere to write its cache"
+                .to_string(),
+        );
+    }
+    let dir = crate::expand_path(raw, &engine.file_path())
+        .map_err(|e| format!("cache_directory '{raw}': {}", e.message))?;
+    let data = std::path::Path::new(&dir).join("data");
+    if !data.is_dir() {
+        return Err(format!(
+            "the bake finished but wrote no cache: {} is not a directory",
+            data.display()
+        ));
+    }
+    let frames = if frame_start == frame_end {
+        vec![frame_start]
+    } else {
+        vec![frame_start, frame_end]
+    };
+    let mut found: Vec<(i64, i64, u64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&data) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some((first, last)) = cache_frames_of(&path) else {
+                continue;
+            };
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if bytes > 0 {
+                found.push((first, last, bytes));
+            }
+        }
+    }
+    let missing: Vec<i64> = frames
+        .iter()
+        .copied()
+        .filter(|frame| {
+            !found
+                .iter()
+                .any(|(first, last, _)| *first <= *frame && *frame <= *last)
+        })
+        .collect();
+    if !missing.is_empty() {
+        let have: Vec<String> = found
+            .iter()
+            .map(|(first, last, _)| {
+                if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}..{last}")
+                }
+            })
+            .collect();
+        return Err(format!(
+            "the bake finished but {} holds no non-empty data file for frame(s) {:?} (frames present: {:?})",
+            data.display(),
+            missing,
+            have
+        ));
+    }
+    Ok(())
+}
+
 /// Scene objects (honouring the filter) with their modifier names.
 fn scene_objects(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, Vec<String>)> {
     let inspect: Value = engine
@@ -863,16 +1011,17 @@ fn bake_fluid(
             continue;
         }
         let started = Instant::now();
-        match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
-            Ok(raw) if op_finished(&raw) => {}
-            Ok(raw) => {
-                errors.push(format!("{object}: FLUID bake did not run: {raw}"));
-                continue;
-            }
+        let raw = match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
+            Ok(raw) => raw,
             Err(error) => {
                 errors.push(format!("{object}: FLUID bake failed: {error:?}"));
                 continue;
             }
+        };
+        // The status and the reports, not just "the call returned".
+        if let Some(reason) = op_failed_because(&raw) {
+            errors.push(format!("{object}: FLUID bake did not run: {reason}"));
+            continue;
         }
         let reached = rna_value(engine, &format!("{settings}.cache_frame_pause_data"));
         if rna_value(engine, &format!("{settings}.has_cache_baked_data")) != true
@@ -882,6 +1031,13 @@ fn bake_fluid(
                 "{object}: FLUID bake stopped at frame {reached} of {}",
                 request.frame_end
             ));
+            continue;
+        }
+        // The domain's flags say a bake ran; only the files say its payload was written.
+        if let Err(reason) =
+            fluid_cache_written(engine, &settings, request.frame_start, request.frame_end)
+        {
+            errors.push(format!("{object}: {reason}"));
             continue;
         }
         baked.push(json!({

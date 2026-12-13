@@ -33,6 +33,26 @@ pub struct CommandContext<'a> {
 
 pub type HandlerFn = fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>;
 
+thread_local! {
+    /// The dirty flag the command running on this thread leaves, when its handler says so: see
+    /// [`set_dirty_override`]. Cleared before every command and taken by its outcome.
+    static DIRTY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the dirty flag this command leaves, over the pre-command snapshot and the spec's
+/// scene-write rule: for a handler whose partial outcome commits — `session.open run_scripts`
+/// rolls the whole open back and restores the flag it found, a plain `session.open` leaves the
+/// new file clean whatever the old session was — so the registry never reports a scene the
+/// handler did not leave.
+pub fn set_dirty_override(dirty: Option<bool>) {
+    DIRTY_OVERRIDE.with(|cell| cell.set(dirty));
+}
+
+/// The override [`set_dirty_override`] set, taken so a later command starts from none.
+fn take_dirty_override() -> Option<bool> {
+    DIRTY_OVERRIDE.with(|cell| cell.replace(None))
+}
+
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, HandlerFn>,
     names: Vec<String>,
@@ -60,6 +80,7 @@ impl Admitted {
 
 impl HandlerRegistry {
     pub fn new() -> Self {
+        ba_freestyle::register_hooks();
         let mut reg = Self {
             handlers: BTreeMap::new(),
             names: Vec::new(),
@@ -146,6 +167,13 @@ impl HandlerRegistry {
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
         let cmd = admitted.cmd();
+        // The session's first command runs against the scene Blender started with, which is the
+        // caller's own: its Freestyle styles are trusted, as caller-authored work. A file's are
+        // trusted only when session.open is told to run its scripts
+        // (handlers::session::handle_open sets the flag for every open), so this applies to the
+        // boot scene alone and never re-enables a file's styles.
+        static BOOT_TRUST: std::sync::Once = std::sync::Once::new();
+        BOOT_TRUST.call_once(|| engine.freestyle_set_allow_scripts(true));
         let spec = specs.get(cmd).expect("admitted commands have a spec");
         let handler = self.handlers[cmd];
         let mut clean_params = admitted.params.clone();
@@ -160,7 +188,7 @@ impl HandlerRegistry {
         // script.run marks the session dirty itself when the program writes (prepare before the
         // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
         // a program that only reads leaves the flag as it found it.
-        let manages_dirty = cmd == "script.run";
+        let manages_dirty = matches!(cmd, "script.run" | "session.open" | "session.reset");
         if spec.writes_scene(&clean_params) && !manages_dirty {
             state.dirty = true;
         }
@@ -171,8 +199,12 @@ impl HandlerRegistry {
             registry: specs,
             registered_commands: &self.names,
         };
+        set_dirty_override(None);
         match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
             Ok(mut val) => {
+                if let Some(dirty) = take_dirty_override() {
+                    ctx.state.dirty = dirty;
+                }
                 ctx.state.command_count += 1;
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
@@ -180,7 +212,10 @@ impl HandlerRegistry {
                 Ok(val)
             }
             Err(e) => {
-                ctx.state.dirty = prev_dirty;
+                // A handler that committed a partial outcome says what the flag is now: restoring
+                // the pre-command one would report a scene it did not leave (a failed open's new
+                // file marked clean, or an unrelated file marked dirty).
+                ctx.state.dirty = take_dirty_override().unwrap_or(prev_dirty);
                 Err(e)
             }
         }
@@ -206,6 +241,7 @@ impl Default for HandlerRegistry {
 pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.catalog", "path"),
     ("asset.export", "path"),
+    ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
     ("camera.fit", "reference"),

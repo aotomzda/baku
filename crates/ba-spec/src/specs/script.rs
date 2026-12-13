@@ -14,8 +14,8 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Runs a JavaScript program in-process that edits Blender data via bpy (D, C), calls ba commands as awaitable functions and uses files through fs (read, write, list, exists, stat), returning one result.".into(),
-        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
+        summary: "Runs a JavaScript program in-process that edits Blender data via bpy (D, C), calls ba commands as awaitable functions and uses files through fs (read, write, list, exists, stat), returning one result. The program comes as code, a file (path) or a .blend's Text datablock (text).".into(),
+        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nBaku runs no Python: the lib has no interpreter. The operators Blender ships as scripts and are needed headless are native here (the bl_ops operators: mesh.primitive_torus_add, object.align and the rest), so bpy.ops runs those; an operator whose work is running Python (a .py file, a text block as a script, an add-on) is refused rather than silently mapped.\nThe program comes one way: code with the source, path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact), or text with the name of a Text datablock in the open .blend (bpy.data.texts), the form a .blend carries its own scripts in; errors name the text block. A Text datablock is compiled as Psychoscript JavaScript, like every program here: Python syntax in a text block fails to compile, because there is no CPython to run it.\nWhere the program came from decides its authority: code and path are the caller's own program and reach what the request reaches, while text and session.open's run_scripts run a program the file carries, under a closed profile of in-memory scene editing (D, C, bpy.ops on scene data, the scene/object/mesh/material/schema commands) with no configuration, session lifecycle, asset, render, snapshot or filesystem authority.\nA run through text or run_scripts is confined to that profile; a refusal names the command and the origin. session.open with run_scripts: true runs the registered blocks (Text datablocks marked Register, use_module) in the same profile.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands and direct bpy writes change.".into(),
         cost_hint: "The called commands' own time plus small per-call VM overhead.".into(),
         params_schema: json!({
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "title": "JavaScript body of an async function: await, return",
                     "type": "string",
                     "minLength": 1,
-                    "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code or path."
+                    "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code, path or text."
                 },
                 "params": {
                     "title": "JSON the program reads as the global params",
@@ -86,9 +86,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\", \"mathutils\" and \"bpy_extras.object_utils\" are builtin modules, imported from anywhere."
                 },
                 "path": {
-                    "title": "Program file, run instead of code",
+                    "title": "Program file, run instead of code or text",
                     "type": "string",
-                    "description": "The program's file, run instead of code (exactly one of the two): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
+                    "description": "The program's file, run instead of code or text (exactly one of the three): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
+                },
+                "text": {
+                    "title": "Name of a Text datablock holding the program",
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Name of a Text datablock in the open .blend (bpy.data.texts), whose body is the program: run instead of code or path (exactly one of the three). The body is compiled as Psychoscript JavaScript (Python syntax fails to compile; there is no CPython), and it runs under the closed in-memory scene-editing profile of a program a file carries: no configuration, session, asset, render, snapshot or filesystem authority. Errors and diagnostics name the text block. session.open with run_scripts: true runs the ones marked Register (use_module) in the same profile."
                 },
                 "root": {
                     "title": "Directory fs reads and writes text files in",
@@ -219,6 +225,10 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandExample {
                 params: json!({"code": "await ba.snapshot.save({name: 'before'});\nD.objects['Cube'].location[2] = 1;\nawait ba.session.save({path: '/tmp/out.blend'});\nreturn 'ok';"}),
                 note: "Checkpoint, edit data in place, then save".into(),
+            },
+            CommandExample {
+                params: json!({"text": "Build", "params": {"count": 3}}),
+                note: "Run the Build text block the open .blend carries, with caller data".into(),
             },
         ],
         mutating: true,
